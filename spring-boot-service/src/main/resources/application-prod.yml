@@ -1,0 +1,63 @@
+# Production Profile Configuration
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+# Server
+server:
+  port: 8080
+  tomcat:
+    max-threads: 200
+    min-spare-threads: 20
+    accept-count: 100
+    connection-timeout: 10000
+
+# AWS
+aws:
+  region: ${AWS_REGION:ap-northeast-1}
+
+# A/B Test - Production settings (conservative)
+ab-test:
+  enabled: true
+  default-model-version: v1.0.0
+  challenger-model-version: v1.1.0
+  challenger-traffic-percent: 10
+  model-endpoints:
+    v1.0.0: ${SAGEMAKER_ENDPOINT_BASELINE:ai-cs-model-prod-baseline}
+    v1.1.0: ${SAGEMAKER_ENDPOINT_CHALLENGER:ai-cs-model-prod-challenger}
+
+# DynamoDB Tables
+dynamodb:
+  tables:
+    conversations: ai_cs_conversations
+    feedbacks: ai_cs_feedbacks
+
+# Logging - Production level
+logging:
+  level:
+    root: WARN
+    com.ecommerce.aics: INFO
+    software.amazon.awssdk: WARN
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
+
+# Metrics - Secure in production
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: when_authorized
+    prometheus:
+      enabled: true
+  server:
+    port: 8081
+
+# Security headers
+server.servlet.session:
+  cookie:
+    http-only: true
+    secure: true

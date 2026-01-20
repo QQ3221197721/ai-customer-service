@@ -1,0 +1,149 @@
+# ============================================
+# AI Customer Service - Local Development
+# docker-compose.yml
+# ============================================
+version: '3.8'
+
+services:
+  # ===========================================
+  # 主服务
+  # ===========================================
+  app:
+    build:
+      context: ./spring-boot-service
+      dockerfile: Dockerfile
+    container_name: ai-customer-service
+    ports:
+      - "8080:8080"
+    environment:
+      - SPRING_PROFILES_ACTIVE=dev
+      - AWS_REGION=ap-northeast-1
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+      # 本地开发使用Mock端点
+      - SAGEMAKER_ENDPOINT_BASELINE=mock-baseline
+      - SAGEMAKER_ENDPOINT_CHALLENGER=mock-challenger
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      - localstack
+      - prometheus
+    networks:
+      - ai-cs-network
+    restart: unless-stopped
+
+  # ===========================================
+  # LocalStack - 模拟AWS服务
+  # ===========================================
+  localstack:
+    image: localstack/localstack:3.0
+    container_name: localstack
+    ports:
+      - "4566:4566"
+      - "4510-4559:4510-4559"
+    environment:
+      - SERVICES=sagemaker,dynamodb,s3,secretsmanager
+      - DEBUG=1
+      - DATA_DIR=/var/lib/localstack/data
+      - DOCKER_HOST=unix:///var/run/docker.sock
+    volumes:
+      - localstack-data:/var/lib/localstack
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - ai-cs-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ===========================================
+  # Mock SageMaker Endpoint - 本地测试用
+  # ===========================================
+  mock-sagemaker:
+    image: python:3.11-slim
+    container_name: mock-sagemaker
+    ports:
+      - "8081:8081"
+    command: >
+      sh -c "pip install flask && python /app/mock_endpoint.py"
+    volumes:
+      - ./scripts/mock_endpoint.py:/app/mock_endpoint.py
+    networks:
+      - ai-cs-network
+    restart: unless-stopped
+
+  # ===========================================
+  # Prometheus - 指标采集
+  # ===========================================
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./monitoring/prometheus-alerts.yml:/etc/prometheus/rules/alerts.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+      - '--storage.tsdb.retention.time=7d'
+    networks:
+      - ai-cs-network
+    restart: unless-stopped
+
+  # ===========================================
+  # Grafana - 可视化监控
+  # ===========================================
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/ai-cs-dashboard.json
+      - ./monitoring/grafana-provisioning:/etc/grafana/provisioning
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    networks:
+      - ai-cs-network
+    restart: unless-stopped
+
+  # ===========================================
+  # AlertManager - 告警管理
+  # ===========================================
+  alertmanager:
+    image: prom/alertmanager:v0.26.0
+    container_name: alertmanager
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml
+      - alertmanager-data:/alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    networks:
+      - ai-cs-network
+    restart: unless-stopped
+
+networks:
+  ai-cs-network:
+    driver: bridge
+
+volumes:
+  localstack-data:
+  prometheus-data:
+  grafana-data:
+  alertmanager-data:

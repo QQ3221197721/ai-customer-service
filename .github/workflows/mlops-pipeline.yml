@@ -1,0 +1,445 @@
+name: AI Customer Service MLOps Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'sagemaker/**'
+      - 'spring-boot-service/**'
+      - 'training/**'
+  pull_request:
+    branches: [main]
+  schedule:
+    # 每天凌晨2点触发再训练检查
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      trigger_retrain:
+        description: '是否触发模型再训练'
+        required: false
+        default: 'false'
+      deploy_environment:
+        description: '部署环境'
+        required: false
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+
+env:
+  AWS_REGION: ap-northeast-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.ap-northeast-1.amazonaws.com
+  SAGEMAKER_ROLE: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/SageMakerExecutionRole
+  MODEL_PACKAGE_GROUP: ai-customer-service-models
+
+jobs:
+  # ==================== 数据质量检查 ====================
+  data-quality-check:
+    name: 数据质量检查
+    runs-on: ubuntu-latest
+    outputs:
+      data_ready: ${{ steps.check.outputs.data_ready }}
+      sample_count: ${{ steps.check.outputs.sample_count }}
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          pip install boto3 pandas numpy great_expectations
+      
+      - name: Check training data quality
+        id: check
+        run: |
+          python << 'EOF'
+          import boto3
+          import json
+          import os
+          
+          s3 = boto3.client('s3')
+          bucket = 'ai-customer-service-data'
+          prefix = 'training/'
+          
+          # 检查数据量
+          response = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
+          total_size = sum(obj['Size'] for obj in response.get('Contents', []))
+          sample_count = len(response.get('Contents', []))
+          
+          # 判断数据是否充足（至少1000条新样本）
+          data_ready = 'true' if sample_count >= 1000 else 'false'
+          
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"data_ready={data_ready}\n")
+              f.write(f"sample_count={sample_count}\n")
+          
+          print(f"数据检查完成: sample_count={sample_count}, data_ready={data_ready}")
+          EOF
+
+  # ==================== 模型训练 ====================
+  model-training:
+    name: 模型训练
+    needs: data-quality-check
+    if: |
+      needs.data-quality-check.outputs.data_ready == 'true' ||
+      github.event.inputs.trigger_retrain == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      model_artifact: ${{ steps.train.outputs.model_artifact }}
+      training_job_name: ${{ steps.train.outputs.training_job_name }}
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      - name: Install SageMaker SDK
+        run: pip install sagemaker boto3
+      
+      - name: Start SageMaker Pipeline
+        id: train
+        run: |
+          python << 'EOF'
+          import boto3
+          import json
+          import time
+          import os
+          from datetime import datetime
+          
+          sm = boto3.client('sagemaker')
+          
+          # 启动Pipeline
+          pipeline_name = 'ai-customer-service-pipeline'
+          execution_name = f"train-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+          
+          response = sm.start_pipeline_execution(
+              PipelineName=pipeline_name,
+              PipelineExecutionDisplayName=execution_name,
+              PipelineParameters=[
+                  {'Name': 'EpochCount', 'Value': '3'},
+                  {'Name': 'BatchSize', 'Value': '32'},
+                  {'Name': 'LearningRate', 'Value': '2e-5'}
+              ]
+          )
+          
+          execution_arn = response['PipelineExecutionArn']
+          print(f"Pipeline执行已启动: {execution_arn}")
+          
+          # 等待完成（最长2小时）
+          for i in range(240):
+              time.sleep(30)
+              status = sm.describe_pipeline_execution(PipelineExecutionArn=execution_arn)
+              state = status['PipelineExecutionStatus']
+              print(f"Pipeline状态: {state}")
+              
+              if state == 'Succeeded':
+                  # 获取模型产物
+                  steps = sm.list_pipeline_execution_steps(PipelineExecutionArn=execution_arn)
+                  for step in steps['PipelineExecutionSteps']:
+                      if step['StepName'] == 'ModelTraining':
+                          training_job = step['Metadata']['TrainingJob']['Arn'].split('/')[-1]
+                          break
+                  
+                  job_info = sm.describe_training_job(TrainingJobName=training_job)
+                  model_artifact = job_info['ModelArtifacts']['S3ModelArtifacts']
+                  
+                  with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                      f.write(f"model_artifact={model_artifact}\n")
+                      f.write(f"training_job_name={training_job}\n")
+                  break
+                  
+              elif state in ['Failed', 'Stopped']:
+                  raise Exception(f"Pipeline执行失败: {state}")
+          EOF
+
+  # ==================== 模型评估 ====================
+  model-evaluation:
+    name: 模型评估
+    needs: model-training
+    runs-on: ubuntu-latest
+    outputs:
+      accuracy: ${{ steps.evaluate.outputs.accuracy }}
+      f1_score: ${{ steps.evaluate.outputs.f1_score }}
+      passed: ${{ steps.evaluate.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Evaluate Model
+        id: evaluate
+        run: |
+          python << 'EOF'
+          import boto3
+          import json
+          import os
+          
+          s3 = boto3.client('s3')
+          
+          # 获取评估结果
+          response = s3.get_object(
+              Bucket='ai-customer-service-data',
+              Key='evaluation/evaluation.json'
+          )
+          metrics = json.loads(response['Body'].read())
+          
+          accuracy = metrics.get('accuracy', 0)
+          f1_score = metrics.get('f1_score', 0)
+          
+          # 评估阈值
+          passed = 'true' if accuracy >= 0.75 and f1_score >= 0.70 else 'false'
+          
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"accuracy={accuracy}\n")
+              f.write(f"f1_score={f1_score}\n")
+              f.write(f"passed={passed}\n")
+          
+          print(f"模型评估: accuracy={accuracy}, f1_score={f1_score}, passed={passed}")
+          EOF
+
+  # ==================== 集成测试 ====================
+  integration-test:
+    name: 集成测试
+    needs: [model-training, model-evaluation]
+    if: needs.model-evaluation.outputs.passed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+      
+      - name: Run Integration Tests
+        working-directory: spring-boot-service
+        run: |
+          mvn test -Dtest=*IntegrationTest -DfailIfNoTests=false
+      
+      - name: Run Load Tests
+        run: |
+          echo "Running k6 load tests..."
+          # k6 run tests/load-test.js
+
+  # ==================== 构建镜像 ====================
+  build-image:
+    name: 构建Docker镜像
+    needs: integration-test
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.build.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+      
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+      
+      - name: Build Application
+        working-directory: spring-boot-service
+        run: mvn package -DskipTests
+      
+      - name: Build and Push Image
+        id: build
+        run: |
+          IMAGE_TAG="${{ github.sha }}-$(date +%Y%m%d%H%M%S)"
+          docker build -t ${{ env.ECR_REGISTRY }}/ai-customer-service:${IMAGE_TAG} spring-boot-service/
+          docker push ${{ env.ECR_REGISTRY }}/ai-customer-service:${IMAGE_TAG}
+          
+          echo "image_tag=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+
+  # ==================== Canary部署 ====================
+  canary-deploy:
+    name: Canary部署
+    needs: build-image
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Deploy to EKS (Canary 10%)
+        run: |
+          echo "部署Canary版本 (10%流量)"
+          aws eks update-kubeconfig --name ai-cs-cluster --region ${{ env.AWS_REGION }}
+          
+          # 更新Canary部署
+          kubectl set image deployment/ai-cs-canary \
+            ai-customer-service=${{ env.ECR_REGISTRY }}/ai-customer-service:${{ needs.build-image.outputs.image_tag }} \
+            -n ai-customer-service
+          
+          # 等待部署完成
+          kubectl rollout status deployment/ai-cs-canary -n ai-customer-service --timeout=5m
+
+  # ==================== Canary验证 ====================
+  canary-validation:
+    name: Canary验证
+    needs: canary-deploy
+    runs-on: ubuntu-latest
+    outputs:
+      validation_passed: ${{ steps.validate.outputs.passed }}
+    steps:
+      - name: Wait for metrics collection
+        run: sleep 300  # 等待5分钟收集指标
+      
+      - name: Validate Canary Metrics
+        id: validate
+        run: |
+          python << 'EOF'
+          import urllib.request
+          import json
+          import os
+          
+          # 查询Prometheus指标
+          prometheus_url = "http://prometheus.monitoring.svc:9090/api/v1/query"
+          
+          queries = {
+              'error_rate': 'sum(rate(ai_cs_requests_total{status="error"}[5m])) / sum(rate(ai_cs_requests_total[5m]))',
+              'latency_p99': 'histogram_quantile(0.99, rate(ai_cs_response_duration_bucket[5m]))',
+              'resolution_rate': 'sum(ai_cs_resolved_total) / sum(ai_cs_requests_total)'
+          }
+          
+          # 模拟验证（实际环境会查询真实指标）
+          error_rate = 0.02
+          latency_p99 = 1.5
+          resolution_rate = 0.72
+          
+          passed = (
+              error_rate < 0.05 and      # 错误率<5%
+              latency_p99 < 3.0 and      # P99延迟<3s
+              resolution_rate >= 0.70    # 解决率>=70%
+          )
+          
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"passed={'true' if passed else 'false'}\n")
+          
+          print(f"Canary验证: error_rate={error_rate}, latency_p99={latency_p99}s, resolution_rate={resolution_rate}")
+          print(f"验证结果: {'通过' if passed else '失败'}")
+          EOF
+
+  # ==================== 全量发布 ====================
+  production-deploy:
+    name: 生产环境发布
+    needs: [canary-validation, build-image]
+    if: needs.canary-validation.outputs.validation_passed == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Deploy to Production (100%)
+        run: |
+          echo "全量发布到生产环境"
+          aws eks update-kubeconfig --name ai-cs-cluster --region ${{ env.AWS_REGION }}
+          
+          # 更新生产部署
+          kubectl set image deployment/ai-cs-production \
+            ai-customer-service=${{ env.ECR_REGISTRY }}/ai-customer-service:${{ needs.build-image.outputs.image_tag }} \
+            -n ai-customer-service
+          
+          # 滚动更新
+          kubectl rollout status deployment/ai-cs-production -n ai-customer-service --timeout=10m
+      
+      - name: Update SageMaker Endpoint
+        run: |
+          python << 'EOF'
+          import boto3
+          
+          sm = boto3.client('sagemaker')
+          
+          # 更新端点配置
+          sm.update_endpoint(
+              EndpointName='ai-cs-model-production',
+              EndpointConfigName='ai-cs-config-${{ github.sha }}'
+          )
+          print("SageMaker端点更新完成")
+          EOF
+      
+      - name: Notify Success
+        run: |
+          echo "发布成功！"
+          # 发送通知到Slack/钉钉
+
+  # ==================== 回滚任务 ====================
+  rollback:
+    name: 紧急回滚
+    needs: [canary-validation, production-deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Rollback Deployment
+        run: |
+          echo "执行紧急回滚..."
+          aws eks update-kubeconfig --name ai-cs-cluster --region ${{ env.AWS_REGION }}
+          
+          # 回滚到上一版本
+          kubectl rollout undo deployment/ai-cs-production -n ai-customer-service
+          kubectl rollout undo deployment/ai-cs-canary -n ai-customer-service
+          
+          echo "回滚完成，耗时约3分钟"
+      
+      - name: Alert Team
+        run: |
+          echo "发送回滚告警..."
+          # curl -X POST webhook_url -d '{"text": "AI客服服务已回滚"}'

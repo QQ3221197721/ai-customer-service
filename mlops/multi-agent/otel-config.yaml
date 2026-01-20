@@ -1,0 +1,278 @@
+# Agent OpenTelemetry 配置
+# 分布式追踪 + 指标采集
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-agent-config
+  namespace: ai-cs
+data:
+  otel-collector-config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+      
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: 'agent-orchestrator'
+              scrape_interval: 15s
+              static_configs:
+                - targets: ['agent-orchestrator:8080']
+            - job_name: 'router-agent'
+              scrape_interval: 15s
+              static_configs:
+                - targets: ['router-agent:8080']
+
+    processors:
+      batch:
+        timeout: 5s
+        send_batch_size: 1000
+      
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 2048
+        spike_limit_mib: 512
+      
+      # 采样策略: 正常流量 1%, 错误流量 100%
+      probabilistic_sampler:
+        sampling_percentage: 1
+      
+      tail_sampling:
+        policies:
+          - name: error-policy
+            type: status_code
+            status_code:
+              status_codes: [ERROR]
+          - name: latency-policy
+            type: latency
+            latency:
+              threshold_ms: 1000
+          - name: probabilistic-policy
+            type: probabilistic
+            probabilistic:
+              sampling_percentage: 1
+
+    exporters:
+      jaeger:
+        endpoint: jaeger-collector:14250
+        tls:
+          insecure: true
+      
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        namespace: ai_cs_agent
+      
+      logging:
+        loglevel: info
+
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, tail_sampling, batch]
+          exporters: [jaeger, logging]
+        
+        metrics:
+          receivers: [otlp, prometheus]
+          processors: [memory_limiter, batch]
+          exporters: [prometheus]
+
+---
+# Agent 状态机配置
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-state-machine
+  namespace: ai-cs
+data:
+  state-machine.yaml: |
+    # 会话状态机定义
+    states:
+      - INIT           # 初始状态
+      - ROUTING        # 路由中
+      - RETRIEVING     # 检索中
+      - GENERATING     # 生成中
+      - QA_CHECKING    # 质检中
+      - SAFETY_AUDIT   # 安全审核中
+      - COMPLETED      # 完成
+      - ESCALATED      # 已转人工
+      - ERROR          # 错误
+    
+    initial: INIT
+    final: [COMPLETED, ESCALATED, ERROR]
+    
+    transitions:
+      - from: INIT
+        to: ROUTING
+        event: START_PROCESS
+        action: invoke_router
+      
+      - from: ROUTING
+        to: ESCALATED
+        event: NEED_ESCALATION
+        condition: "router_response.need_escalation == true"
+        action: route_to_human
+      
+      - from: ROUTING
+        to: RETRIEVING
+        event: NEED_RETRIEVAL
+        condition: "router_response.need_retrieval == true"
+        action: invoke_retrieval
+      
+      - from: ROUTING
+        to: GENERATING
+        event: SKIP_RETRIEVAL
+        condition: "router_response.need_retrieval == false"
+        action: invoke_answer
+      
+      - from: RETRIEVING
+        to: GENERATING
+        event: RETRIEVAL_DONE
+        action: invoke_answer
+      
+      - from: RETRIEVING
+        to: GENERATING
+        event: RETRIEVAL_TIMEOUT
+        action: invoke_answer_without_context
+      
+      - from: GENERATING
+        to: QA_CHECKING
+        event: GENERATION_DONE
+        action: invoke_qa
+      
+      - from: GENERATING
+        to: ESCALATED
+        event: GENERATION_FAILED
+        action: route_to_human
+      
+      - from: QA_CHECKING
+        to: SAFETY_AUDIT
+        event: QA_PASSED
+        action: invoke_safety
+      
+      - from: QA_CHECKING
+        to: GENERATING
+        event: QA_FAILED_RETRY
+        condition: "retry_count < 1"
+        action: regenerate_answer
+      
+      - from: QA_CHECKING
+        to: ESCALATED
+        event: QA_FAILED_ESCALATE
+        condition: "retry_count >= 1"
+        action: route_to_human
+      
+      - from: SAFETY_AUDIT
+        to: COMPLETED
+        event: SAFETY_PASSED
+        action: return_response
+      
+      - from: SAFETY_AUDIT
+        to: COMPLETED
+        event: SAFETY_SANITIZED
+        action: return_sanitized_response
+      
+      - from: SAFETY_AUDIT
+        to: ESCALATED
+        event: SAFETY_BLOCKED
+        action: route_to_manual_review
+      
+      # 任意状态遇到错误
+      - from: "*"
+        to: ERROR
+        event: SYSTEM_ERROR
+        action: log_error_and_fallback
+    
+    # 超时配置
+    timeouts:
+      ROUTING: 50ms
+      RETRIEVING: 200ms
+      GENERATING: 3000ms
+      QA_CHECKING: 100ms
+      SAFETY_AUDIT: 50ms
+    
+    # 重试配置
+    retries:
+      ROUTING: 1
+      RETRIEVING: 2
+      GENERATING: 1
+      QA_CHECKING: 0
+      SAFETY_AUDIT: 1
+
+---
+# Agent 指标定义
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-metrics-config
+  namespace: ai-cs
+data:
+  metrics.yaml: |
+    # Prometheus 指标定义
+    metrics:
+      # 计数器
+      counters:
+        - name: ai_cs_agent_requests_total
+          help: "Total agent requests"
+          labels: [agent_type, intent, status]
+        
+        - name: ai_cs_agent_errors_total
+          help: "Total agent errors"
+          labels: [agent_type, error_type]
+        
+        - name: ai_cs_escalations_total
+          help: "Total escalations to human"
+          labels: [reason, intent]
+        
+        - name: ai_cs_safety_violations_total
+          help: "Total safety violations"
+          labels: [violation_type]
+      
+      # 直方图
+      histograms:
+        - name: ai_cs_agent_latency_seconds
+          help: "Agent processing latency"
+          labels: [agent_type]
+          buckets: [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]
+        
+        - name: ai_cs_e2e_latency_seconds
+          help: "End-to-end processing latency"
+          labels: [intent, ab_group]
+          buckets: [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5]
+        
+        - name: ai_cs_tokens_per_request
+          help: "Tokens per request"
+          labels: [token_type, model_version]
+          buckets: [50, 100, 200, 500, 1000, 2000, 4000]
+      
+      # Gauge
+      gauges:
+        - name: ai_cs_active_sessions
+          help: "Current active sessions"
+          labels: [ab_group]
+        
+        - name: ai_cs_agent_queue_size
+          help: "Agent request queue size"
+          labels: [agent_type]
+    
+    # SLO 定义
+    slos:
+      - name: availability
+        target: 99.95
+        window: 30d
+        metric: "sum(rate(ai_cs_agent_requests_total{status='success'}[5m])) / sum(rate(ai_cs_agent_requests_total[5m]))"
+      
+      - name: latency_p99
+        target: 1000  # ms
+        window: 1h
+        metric: "histogram_quantile(0.99, sum(rate(ai_cs_e2e_latency_seconds_bucket[5m])) by (le))"
+      
+      - name: ttft_p99
+        target: 500  # ms
+        window: 1h
+        metric: "histogram_quantile(0.99, sum(rate(ai_cs_agent_latency_seconds_bucket{agent_type='answer'}[5m])) by (le))"

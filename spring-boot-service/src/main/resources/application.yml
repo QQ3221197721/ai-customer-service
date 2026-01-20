@@ -1,0 +1,114 @@
+# Application Configuration
+spring:
+  application:
+    name: ai-customer-service
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+  threads:
+    virtual:
+      enabled: true
+
+# Server Configuration
+server:
+  port: 8080
+  servlet:
+    context-path: /
+  compression:
+    enabled: true
+    mime-types: application/json,application/xml,text/html,text/xml,text/plain
+  shutdown: graceful
+  tomcat:
+    threads:
+      max: 200
+      min-spare: 20
+    connection-timeout: 5s
+    max-connections: 8192
+    accept-count: 100
+
+# AWS Configuration
+aws:
+  region: ap-northeast-1
+
+# A/B Test Configuration
+ab-test:
+  enabled: true
+  default-model-version: v1.0.0
+  challenger-model-version: v1.1.0
+  challenger-traffic-percent: 30
+  model-endpoints:
+    v1.0.0: ai-cs-model-baseline
+    v1.1.0: ai-cs-model-challenger
+  whitelist-user-ids: []
+  blacklist-user-ids: []
+
+# Actuator & Metrics
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+      base-path: /actuator
+  endpoint:
+    health:
+      show-details: when_authorized
+    prometheus:
+      enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    export:
+      prometheus:
+        enabled: true
+        step: 10s
+
+# Logging
+logging:
+  level:
+    root: INFO
+    com.ecommerce.aics: DEBUG
+    software.amazon.awssdk: WARN
+    io.github.resilience4j: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
+
+# Resilience4j Configuration
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        registerHealthIndicator: true
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        permittedNumberOfCallsInHalfOpenState: 3
+        automaticTransitionFromOpenToHalfOpenEnabled: true
+        waitDurationInOpenState: 5s
+        failureRateThreshold: 50
+  retry:
+    configs:
+      default:
+        maxAttempts: 3
+        waitDuration: 500ms
+  timelimiter:
+    configs:
+      default:
+        cancelRunningFuture: true
+        timeoutDuration: 3s
+
+---
+# Production Profile
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+ab-test:
+  challenger-traffic-percent: 10
+
+logging:
+  level:
+    root: WARN
+    com.ecommerce.aics: INFO

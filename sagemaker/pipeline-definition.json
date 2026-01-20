@@ -1,0 +1,319 @@
+{
+  "Version": "2020-12-01",
+  "Metadata": {
+    "PipelineName": "ai-customer-service-pipeline",
+    "PipelineDescription": "AI客服智能体训练评估模型注册流水线",
+    "PipelineArn": "arn:aws:sagemaker:ap-northeast-1:${AWS_ACCOUNT_ID}:pipeline/ai-customer-service-pipeline"
+  },
+  "Parameters": [
+    {
+      "Name": "InputDataUrl",
+      "Type": "String",
+      "DefaultValue": "s3://ai-customer-service-data/training/"
+    },
+    {
+      "Name": "ModelApprovalStatus",
+      "Type": "String",
+      "DefaultValue": "PendingManualApproval"
+    },
+    {
+      "Name": "BaseModelName",
+      "Type": "String",
+      "DefaultValue": "bert-base-chinese"
+    },
+    {
+      "Name": "TrainingInstanceType",
+      "Type": "String",
+      "DefaultValue": "ml.g4dn.xlarge"
+    },
+    {
+      "Name": "TrainingInstanceCount",
+      "Type": "Integer",
+      "DefaultValue": 1
+    },
+    {
+      "Name": "EpochCount",
+      "Type": "Integer",
+      "DefaultValue": 3
+    },
+    {
+      "Name": "BatchSize",
+      "Type": "Integer",
+      "DefaultValue": 32
+    },
+    {
+      "Name": "LearningRate",
+      "Type": "Float",
+      "DefaultValue": 2e-5
+    },
+    {
+      "Name": "AccuracyThreshold",
+      "Type": "Float",
+      "DefaultValue": 0.75
+    }
+  ],
+  "PipelineExperimentConfig": {
+    "ExperimentName": "ai-customer-service-experiments",
+    "TrialName": "pipeline-trial"
+  },
+  "Steps": [
+    {
+      "Name": "DataPreprocessing",
+      "Type": "Processing",
+      "Arguments": {
+        "ProcessingResources": {
+          "ClusterConfig": {
+            "InstanceType": "ml.m5.xlarge",
+            "InstanceCount": 1,
+            "VolumeSizeInGB": 50
+          }
+        },
+        "ProcessingInputs": [
+          {
+            "InputName": "raw-data",
+            "S3Input": {
+              "S3Uri": {"Get": "Parameters.InputDataUrl"},
+              "LocalPath": "/opt/ml/processing/input",
+              "S3DataType": "S3Prefix",
+              "S3InputMode": "File"
+            }
+          }
+        ],
+        "ProcessingOutputConfig": {
+          "Outputs": [
+            {
+              "OutputName": "train",
+              "S3Output": {
+                "S3Uri": "s3://ai-customer-service-data/processed/train/",
+                "LocalPath": "/opt/ml/processing/output/train",
+                "S3UploadMode": "EndOfJob"
+              }
+            },
+            {
+              "OutputName": "validation",
+              "S3Output": {
+                "S3Uri": "s3://ai-customer-service-data/processed/validation/",
+                "LocalPath": "/opt/ml/processing/output/validation",
+                "S3UploadMode": "EndOfJob"
+              }
+            },
+            {
+              "OutputName": "test",
+              "S3Output": {
+                "S3Uri": "s3://ai-customer-service-data/processed/test/",
+                "LocalPath": "/opt/ml/processing/output/test",
+                "S3UploadMode": "EndOfJob"
+              }
+            }
+          ]
+        },
+        "AppSpecification": {
+          "ImageUri": "${AWS_ACCOUNT_ID}.dkr.ecr.ap-northeast-1.amazonaws.com/ai-cs-preprocessing:latest",
+          "ContainerEntrypoint": ["python3", "/opt/ml/processing/code/preprocess.py"]
+        },
+        "RoleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/SageMakerExecutionRole"
+      }
+    },
+    {
+      "Name": "ModelTraining",
+      "Type": "Training",
+      "Arguments": {
+        "AlgorithmSpecification": {
+          "TrainingImage": "${AWS_ACCOUNT_ID}.dkr.ecr.ap-northeast-1.amazonaws.com/ai-cs-training:latest",
+          "TrainingInputMode": "File",
+          "MetricDefinitions": [
+            {"Name": "train:loss", "Regex": "train_loss: ([0-9\\.]+)"},
+            {"Name": "train:accuracy", "Regex": "train_accuracy: ([0-9\\.]+)"},
+            {"Name": "eval:loss", "Regex": "eval_loss: ([0-9\\.]+)"},
+            {"Name": "eval:accuracy", "Regex": "eval_accuracy: ([0-9\\.]+)"},
+            {"Name": "eval:f1", "Regex": "eval_f1: ([0-9\\.]+)"}
+          ]
+        },
+        "HyperParameters": {
+          "model_name": {"Get": "Parameters.BaseModelName"},
+          "epochs": {"Get": "Parameters.EpochCount"},
+          "batch_size": {"Get": "Parameters.BatchSize"},
+          "learning_rate": {"Get": "Parameters.LearningRate"},
+          "max_seq_length": "512",
+          "warmup_steps": "500",
+          "weight_decay": "0.01",
+          "num_labels": "50"
+        },
+        "InputDataConfig": [
+          {
+            "ChannelName": "train",
+            "DataSource": {
+              "S3DataSource": {
+                "S3DataType": "S3Prefix",
+                "S3Uri": {"Get": "Steps.DataPreprocessing.ProcessingOutputConfig.Outputs['train'].S3Output.S3Uri"},
+                "S3DataDistributionType": "FullyReplicated"
+              }
+            },
+            "ContentType": "application/json"
+          },
+          {
+            "ChannelName": "validation",
+            "DataSource": {
+              "S3DataSource": {
+                "S3DataType": "S3Prefix",
+                "S3Uri": {"Get": "Steps.DataPreprocessing.ProcessingOutputConfig.Outputs['validation'].S3Output.S3Uri"},
+                "S3DataDistributionType": "FullyReplicated"
+              }
+            },
+            "ContentType": "application/json"
+          }
+        ],
+        "OutputDataConfig": {
+          "S3OutputPath": "s3://ai-customer-service-data/models/"
+        },
+        "ResourceConfig": {
+          "InstanceType": {"Get": "Parameters.TrainingInstanceType"},
+          "InstanceCount": {"Get": "Parameters.TrainingInstanceCount"},
+          "VolumeSizeInGB": 100
+        },
+        "StoppingCondition": {
+          "MaxRuntimeInSeconds": 86400
+        },
+        "RoleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/SageMakerExecutionRole"
+      },
+      "DependsOn": ["DataPreprocessing"]
+    },
+    {
+      "Name": "ModelEvaluation",
+      "Type": "Processing",
+      "Arguments": {
+        "ProcessingResources": {
+          "ClusterConfig": {
+            "InstanceType": "ml.m5.xlarge",
+            "InstanceCount": 1,
+            "VolumeSizeInGB": 50
+          }
+        },
+        "ProcessingInputs": [
+          {
+            "InputName": "model",
+            "S3Input": {
+              "S3Uri": {"Get": "Steps.ModelTraining.ModelArtifacts.S3ModelArtifacts"},
+              "LocalPath": "/opt/ml/processing/model",
+              "S3DataType": "S3Prefix",
+              "S3InputMode": "File"
+            }
+          },
+          {
+            "InputName": "test",
+            "S3Input": {
+              "S3Uri": {"Get": "Steps.DataPreprocessing.ProcessingOutputConfig.Outputs['test'].S3Output.S3Uri"},
+              "LocalPath": "/opt/ml/processing/test",
+              "S3DataType": "S3Prefix",
+              "S3InputMode": "File"
+            }
+          }
+        ],
+        "ProcessingOutputConfig": {
+          "Outputs": [
+            {
+              "OutputName": "evaluation",
+              "S3Output": {
+                "S3Uri": "s3://ai-customer-service-data/evaluation/",
+                "LocalPath": "/opt/ml/processing/evaluation",
+                "S3UploadMode": "EndOfJob"
+              }
+            }
+          ]
+        },
+        "AppSpecification": {
+          "ImageUri": "${AWS_ACCOUNT_ID}.dkr.ecr.ap-northeast-1.amazonaws.com/ai-cs-evaluation:latest",
+          "ContainerEntrypoint": ["python3", "/opt/ml/processing/code/evaluate.py"]
+        },
+        "RoleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/SageMakerExecutionRole"
+      },
+      "DependsOn": ["ModelTraining"],
+      "PropertyFiles": [
+        {
+          "PropertyFileName": "EvaluationReport",
+          "OutputName": "evaluation",
+          "FilePath": "evaluation.json"
+        }
+      ]
+    },
+    {
+      "Name": "CheckAccuracyCondition",
+      "Type": "Condition",
+      "Arguments": {
+        "Conditions": [
+          {
+            "Type": "GreaterThanOrEqualTo",
+            "LeftValue": {"Get": "Steps.ModelEvaluation.PropertyFiles['EvaluationReport']['accuracy']"},
+            "RightValue": {"Get": "Parameters.AccuracyThreshold"}
+          }
+        ],
+        "IfSteps": ["RegisterModel", "CreateModelPackage"],
+        "ElseSteps": ["FailPipeline"]
+      },
+      "DependsOn": ["ModelEvaluation"]
+    },
+    {
+      "Name": "RegisterModel",
+      "Type": "RegisterModel",
+      "Arguments": {
+        "ModelPackageGroupName": "ai-customer-service-models",
+        "ModelPackageDescription": "AI客服意图分类模型",
+        "ModelApprovalStatus": {"Get": "Parameters.ModelApprovalStatus"},
+        "InferenceSpecification": {
+          "Containers": [
+            {
+              "Image": "${AWS_ACCOUNT_ID}.dkr.ecr.ap-northeast-1.amazonaws.com/ai-cs-inference:latest",
+              "ModelDataUrl": {"Get": "Steps.ModelTraining.ModelArtifacts.S3ModelArtifacts"},
+              "Framework": "PYTORCH",
+              "FrameworkVersion": "2.0",
+              "NearestModelName": "bert-base-chinese"
+            }
+          ],
+          "SupportedContentTypes": ["application/json"],
+          "SupportedResponseMIMETypes": ["application/json"],
+          "SupportedRealtimeInferenceInstanceTypes": ["ml.g4dn.xlarge", "ml.g5.xlarge"],
+          "SupportedTransformInstanceTypes": ["ml.m5.xlarge"]
+        },
+        "ModelMetrics": {
+          "ModelQuality": {
+            "Statistics": {
+              "ContentType": "application/json",
+              "S3Uri": "s3://ai-customer-service-data/evaluation/evaluation.json"
+            }
+          }
+        },
+        "CustomerMetadataProperties": {
+          "TrainingJobName": {"Get": "Steps.ModelTraining.TrainingJobName"},
+          "EvaluationAccuracy": {"Get": "Steps.ModelEvaluation.PropertyFiles['EvaluationReport']['accuracy']"},
+          "EvaluationF1Score": {"Get": "Steps.ModelEvaluation.PropertyFiles['EvaluationReport']['f1_score']"}
+        }
+      },
+      "DependsOn": ["CheckAccuracyCondition"]
+    },
+    {
+      "Name": "CreateModelPackage",
+      "Type": "CreateModel",
+      "Arguments": {
+        "ModelName": "ai-customer-service-model",
+        "PrimaryContainer": {
+          "Image": "${AWS_ACCOUNT_ID}.dkr.ecr.ap-northeast-1.amazonaws.com/ai-cs-inference:latest",
+          "ModelDataUrl": {"Get": "Steps.ModelTraining.ModelArtifacts.S3ModelArtifacts"},
+          "Environment": {
+            "MODEL_NAME": "ai-customer-service",
+            "MAX_SEQ_LENGTH": "512",
+            "BATCH_SIZE": "8"
+          }
+        },
+        "ExecutionRoleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/SageMakerExecutionRole"
+      },
+      "DependsOn": ["CheckAccuracyCondition"]
+    },
+    {
+      "Name": "FailPipeline",
+      "Type": "Fail",
+      "Arguments": {
+        "ErrorMessage": "模型评估未达到准确率阈值，流水线终止"
+      }
+    }
+  ]
+}
