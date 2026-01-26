@@ -1,0 +1,52 @@
+# Development Profile Configuration
+spring:
+  config:
+    activate:
+      on-profile: dev
+
+# Server
+server:
+  port: 8080
+
+# AWS - Local development with LocalStack
+aws:
+  region: us-east-1
+  endpoint-override: http://localhost:4566
+  access-key: test
+  secret-key: test
+
+# A/B Test - Dev settings
+ab-test:
+  enabled: true
+  default-model-version: v1.0.0-dev
+  challenger-model-version: v1.1.0-dev
+  challenger-traffic-percent: 50
+  model-endpoints:
+    v1.0.0-dev: ai-cs-model-dev-baseline
+    v1.1.0-dev: ai-cs-model-dev-challenger
+
+# DynamoDB Tables
+dynamodb:
+  tables:
+    conversations: ai_cs_conversations_dev
+    feedbacks: ai_cs_feedbacks_dev
+
+# Logging - Verbose for development
+logging:
+  level:
+    root: INFO
+    com.ecommerce.aics: DEBUG
+    software.amazon.awssdk: DEBUG
+    org.springframework.web: DEBUG
+  pattern:
+    console: "%d{HH:mm:ss.SSS} [%thread] %highlight(%-5level) %cyan(%logger{36}) - %msg%n"
+
+# Metrics
+management:
+  endpoints:
+    web:
+      exposure:
+        include: "*"
+  endpoint:
+    health:
+      show-details: always

@@ -1,0 +1,76 @@
+# ============================================
+# AI Customer Service - .gitignore
+# ============================================
+
+# Java/Maven
+target/
+*.class
+*.jar
+*.war
+*.nar
+*.ear
+*.zip
+*.tar.gz
+*.rar
+
+# Maven
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.project
+.classpath
+.settings/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Environment
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+secrets/
+
+# AWS
+.aws/
+credentials
+
+# SageMaker
+.sagemaker/
+model_artifacts/
+
+# Docker
+docker-compose.override.yml
+
+# Test Reports
+surefire-reports/
+failsafe-reports/
+coverage/
+jacoco.exec
+
+# Temporary
+tmp/
+temp/
+*.tmp

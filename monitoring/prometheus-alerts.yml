@@ -1,0 +1,102 @@
+groups:
+  - name: ai-customer-service-alerts
+    rules:
+      # 解决率告警
+      - alert: AIResolutionRateLow
+        expr: |
+          (sum(ai_cs_resolved_total) / sum(ai_cs_requests_total) * 100) < 65
+        for: 5m
+        labels:
+          severity: critical
+          service: ai-customer-service
+        annotations:
+          summary: "AI解决率过低"
+          description: "当前AI解决率 {{ $value | printf \"%.1f\" }}%，低于65%阈值，持续5分钟"
+          runbook_url: "https://wiki.example.com/runbook/ai-cs-resolution-rate"
+
+      # 错误率告警
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(ai_cs_requests_total{status="error"}[5m])) 
+          / sum(rate(ai_cs_requests_total[5m])) > 0.05
+        for: 3m
+        labels:
+          severity: critical
+          service: ai-customer-service
+        annotations:
+          summary: "AI客服错误率过高"
+          description: "当前错误率 {{ $value | printf \"%.2f\" }}%，超过5%阈值"
+
+      # 延迟告警
+      - alert: HighLatencyP99
+        expr: |
+          histogram_quantile(0.99, sum(rate(ai_cs_response_duration_bucket[5m])) by (le)) > 3
+        for: 5m
+        labels:
+          severity: warning
+          service: ai-customer-service
+        annotations:
+          summary: "AI客服P99延迟过高"
+          description: "当前P99延迟 {{ $value | printf \"%.2f\" }}s，超过3秒阈值"
+
+      # 模型推理超时
+      - alert: ModelInferenceTimeout
+        expr: |
+          histogram_quantile(0.95, sum(rate(ai_cs_inference_duration_bucket[5m])) by (le)) > 5
+        for: 3m
+        labels:
+          severity: critical
+          service: ai-customer-service
+        annotations:
+          summary: "模型推理超时"
+          description: "模型推理P95延迟 {{ $value | printf \"%.2f\" }}s，可能SageMaker端点异常"
+
+      # QPS突增告警
+      - alert: TrafficSpike
+        expr: |
+          sum(rate(ai_cs_requests_total[1m])) > 
+          sum(rate(ai_cs_requests_total[1h] offset 1d)) * 2
+        for: 5m
+        labels:
+          severity: warning
+          service: ai-customer-service
+        annotations:
+          summary: "流量突增"
+          description: "当前QPS是昨日同期的2倍以上，请关注系统负载"
+
+      # A/B测试挑战者异常
+      - alert: ChallengerModelUnderperform
+        expr: |
+          (sum(ai_cs_resolved_total{group="challenger"}) / sum(ai_cs_requests_total{group="challenger"}))
+          < 
+          (sum(ai_cs_resolved_total{group="baseline"}) / sum(ai_cs_requests_total{group="baseline"})) * 0.9
+        for: 10m
+        labels:
+          severity: warning
+          service: ai-customer-service
+        annotations:
+          summary: "挑战者模型表现不佳"
+          description: "挑战者模型解决率低于基线模型90%，建议检查或回滚"
+
+      # 服务不可用
+      - alert: ServiceDown
+        expr: up{job="ai-customer-service"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: ai-customer-service
+        annotations:
+          summary: "AI客服服务不可用"
+          description: "服务实例 {{ $labels.instance }} 已下线"
+
+      # 转人工率过高
+      - alert: HighEscalationRate
+        expr: |
+          sum(rate(ai_cs_escalated_total[5m])) / sum(rate(ai_cs_requests_total[5m])) > 0.4
+        for: 10m
+        labels:
+          severity: warning
+          service: ai-customer-service
+        annotations:
+          summary: "转人工率过高"
+          description: "当前转人工率 {{ $value | printf \"%.1f\" }}%，超过40%"

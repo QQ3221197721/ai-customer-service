@@ -1,0 +1,227 @@
+# ============================================
+# QLoRA 微调工厂配置
+# 70B 模型 8卡 A100-80G 3小时完成 1 epoch
+# ============================================
+
+# DeepSpeed ZeRO-3 配置
+deepspeed_config: &deepspeed_config
+  zero_optimization:
+    stage: 3
+    offload_optimizer:
+      device: cpu
+      pin_memory: true
+    offload_param:
+      device: cpu
+      pin_memory: true
+    overlap_comm: true
+    contiguous_gradients: true
+    sub_group_size: 1e9
+    reduce_bucket_size: auto
+    stage3_prefetch_bucket_size: auto
+    stage3_param_persistence_threshold: auto
+    stage3_max_live_parameters: 1e9
+    stage3_max_reuse_distance: 1e9
+    stage3_gather_16bit_weights_on_model_save: true
+  
+  bf16:
+    enabled: true
+  
+  gradient_accumulation_steps: 4
+  gradient_clipping: 1.0
+  
+  train_batch_size: auto
+  train_micro_batch_size_per_gpu: 1
+  
+  wall_clock_breakdown: false
+  
+  # 通信优化
+  communication_data_type: bf16
+  prescale_gradients: false
+  gradient_predivide_factor: 1.0
+
+# 训练配置
+training:
+  # 基座模型
+  base_model: "Qwen/Qwen2-72B-Chat"
+  
+  # QLoRA 配置
+  lora:
+    r: 64                    # LoRA rank
+    alpha: 128               # LoRA alpha
+    dropout: 0.05
+    target_modules:
+      - q_proj
+      - k_proj
+      - v_proj
+      - o_proj
+      - gate_proj
+      - up_proj
+      - down_proj
+    bias: none
+    task_type: CAUSAL_LM
+  
+  # 量化配置
+  quantization:
+    load_in_8bit: true
+    bnb_8bit_compute_dtype: bfloat16
+    bnb_8bit_use_double_quant: true
+    bnb_8bit_quant_type: nf4
+  
+  # 训练超参数
+  hyperparameters:
+    num_train_epochs: 3
+    per_device_train_batch_size: 1
+    per_device_eval_batch_size: 1
+    gradient_accumulation_steps: 4
+    learning_rate: 2.0e-4
+    lr_scheduler_type: cosine
+    warmup_ratio: 0.03
+    weight_decay: 0.001
+    max_grad_norm: 1.0
+    
+    # 序列长度
+    max_seq_length: 4096
+    
+    # 保存策略
+    save_strategy: steps
+    save_steps: 500
+    save_total_limit: 3
+    
+    # 评估
+    eval_strategy: steps
+    eval_steps: 500
+    
+    # 日志
+    logging_steps: 10
+    report_to: wandb
+
+# 数据配置
+data:
+  train_file: s3://ai-cs-data/finetune/train.jsonl
+  eval_file: s3://ai-cs-data/finetune/eval.jsonl
+  
+  # 数据格式
+  format: instruction
+  prompt_template: |
+    <|im_start|>system
+    你是一个专业的电商客服助手，请根据用户的问题提供准确、有帮助的回答。
+    <|im_end|>
+    <|im_start|>user
+    {instruction}
+    <|im_end|>
+    <|im_start|>assistant
+    {output}<|im_end|>
+
+# 硬件配置
+hardware:
+  gpu_type: A100-80G
+  num_gpus: 8
+  cpu_cores: 64
+  memory_gb: 512
+
+# 输出配置
+output:
+  output_dir: s3://ai-cs-models/finetune/${run_name}
+  model_name: ai-cs-qwen2-72b-lora
+  push_to_hub: false
+
+---
+# 微调启动脚本
+launch_script: |
+  #!/bin/bash
+  # QLoRA 微调启动脚本
+  # 预计时长: 3 小时 / epoch (8x A100-80G)
+  
+  set -e
+  
+  export WANDB_PROJECT="ai-cs-finetune"
+  export WANDB_RUN_NAME="${RUN_NAME:-finetune-$(date +%Y%m%d-%H%M%S)}"
+  export HF_HOME="/data/huggingface"
+  export TRANSFORMERS_CACHE="/data/huggingface/transformers"
+  
+  # 检查 GPU
+  nvidia-smi
+  
+  # DeepSpeed 配置文件
+  cat > ds_config.json << 'EOF'
+  {
+    "zero_optimization": {
+      "stage": 3,
+      "offload_optimizer": {"device": "cpu", "pin_memory": true},
+      "offload_param": {"device": "cpu", "pin_memory": true},
+      "overlap_comm": true,
+      "contiguous_gradients": true,
+      "reduce_bucket_size": "auto",
+      "stage3_prefetch_bucket_size": "auto",
+      "stage3_param_persistence_threshold": "auto",
+      "stage3_gather_16bit_weights_on_model_save": true
+    },
+    "bf16": {"enabled": true},
+    "gradient_accumulation_steps": 4,
+    "gradient_clipping": 1.0,
+    "train_micro_batch_size_per_gpu": 1,
+    "wall_clock_breakdown": false
+  }
+  EOF
+  
+  # 启动训练
+  deepspeed --num_gpus=8 train.py \
+    --model_name_or_path Qwen/Qwen2-72B-Chat \
+    --data_path /data/train.jsonl \
+    --output_dir /output/${WANDB_RUN_NAME} \
+    --num_train_epochs 3 \
+    --per_device_train_batch_size 1 \
+    --per_device_eval_batch_size 1 \
+    --gradient_accumulation_steps 4 \
+    --learning_rate 2e-4 \
+    --lr_scheduler_type cosine \
+    --warmup_ratio 0.03 \
+    --weight_decay 0.001 \
+    --max_seq_length 4096 \
+    --save_strategy steps \
+    --save_steps 500 \
+    --eval_strategy steps \
+    --eval_steps 500 \
+    --logging_steps 10 \
+    --bf16 true \
+    --deepspeed ds_config.json \
+    --lora_r 64 \
+    --lora_alpha 128 \
+    --lora_dropout 0.05 \
+    --load_in_8bit true \
+    --report_to wandb
+  
+  echo "Training completed!"
+
+---
+# GPU 内存占用曲线 (预期)
+memory_profile:
+  description: |
+    8x A100-80G 训练 Qwen2-72B (QLoRA)
+    
+    峰值内存: ~65GB / GPU
+    
+    内存分布:
+    - 模型参数 (8-bit): ~36GB
+    - LoRA 参数: ~2GB
+    - 优化器状态 (CPU offload): ~0GB GPU
+    - 梯度: ~8GB
+    - 激活值: ~15GB
+    - 其他: ~4GB
+    
+    训练吞吐: ~1200 samples/hour
+    预计时长: 3 hours / epoch (50K samples)
+  
+  checkpoints:
+    - step: 0
+      gpu_memory_gb: 42
+      note: "模型加载完成"
+    - step: 100
+      gpu_memory_gb: 58
+      note: "前向传播稳定"
+    - step: 500
+      gpu_memory_gb: 65
+      note: "峰值内存"
+    - step: 1000
+      gpu_memory_gb: 62
+      note: "梯度检查点生效"

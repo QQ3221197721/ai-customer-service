@@ -1,0 +1,227 @@
+{
+  "cost_dashboard": {
+    "title": "AI客服成本观测中心",
+    "description": "单轮成本实时监控，精确到 0.0001 元",
+    
+    "variables": [
+      {
+        "name": "model_version",
+        "type": "query",
+        "query": "label_values(ai_cs_cost_per_request, model_version)",
+        "multi": true,
+        "includeAll": true
+      },
+      {
+        "name": "ab_group",
+        "type": "query",
+        "query": "label_values(ai_cs_cost_per_request, ab_group)",
+        "multi": true
+      },
+      {
+        "name": "time_range",
+        "type": "interval",
+        "options": ["5m", "15m", "1h", "6h", "24h"]
+      }
+    ],
+    
+    "panels": [
+      {
+        "id": 1,
+        "title": "单轮成本实时值",
+        "type": "stat",
+        "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+        "targets": [
+          {
+            "expr": "avg(ai_cs_cost_per_request{model_version=~\"$model_version\"})",
+            "legendFormat": "当前成本"
+          }
+        ],
+        "thresholds": [
+          {"value": 0, "color": "green"},
+          {"value": 0.008, "color": "yellow"},
+          {"value": 0.012, "color": "red"}
+        ],
+        "unit": "currencyCNY",
+        "decimals": 4
+      },
+      {
+        "id": 2,
+        "title": "成本趋势",
+        "type": "timeseries",
+        "gridPos": {"x": 6, "y": 0, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "avg(ai_cs_cost_per_request{model_version=~\"$model_version\"}) by (model_version)",
+            "legendFormat": "{{model_version}}"
+          },
+          {
+            "expr": "0.01",
+            "legendFormat": "成本上限"
+          }
+        ]
+      },
+      {
+        "id": 3,
+        "title": "成本构成饼图",
+        "type": "piechart",
+        "gridPos": {"x": 18, "y": 0, "w": 6, "h": 8},
+        "targets": [
+          {
+            "expr": "sum(ai_cs_input_token_cost)",
+            "legendFormat": "输入Token"
+          },
+          {
+            "expr": "sum(ai_cs_output_token_cost)",
+            "legendFormat": "输出Token"
+          },
+          {
+            "expr": "sum(ai_cs_vector_query_cost)",
+            "legendFormat": "向量检索"
+          },
+          {
+            "expr": "sum(ai_cs_feature_read_cost)",
+            "legendFormat": "特征读取"
+          }
+        ]
+      },
+      {
+        "id": 4,
+        "title": "Token 消耗",
+        "type": "timeseries",
+        "gridPos": {"x": 0, "y": 8, "w": 12, "h": 6},
+        "targets": [
+          {
+            "expr": "sum(rate(ai_cs_input_tokens_total[$time_range])) by (model_version)",
+            "legendFormat": "输入 {{model_version}}"
+          },
+          {
+            "expr": "sum(rate(ai_cs_output_tokens_total[$time_range])) by (model_version)",
+            "legendFormat": "输出 {{model_version}}"
+          }
+        ]
+      },
+      {
+        "id": 5,
+        "title": "每日成本累计",
+        "type": "stat",
+        "gridPos": {"x": 12, "y": 8, "w": 6, "h": 6},
+        "targets": [
+          {
+            "expr": "sum(increase(ai_cs_total_cost[24h]))",
+            "legendFormat": "今日成本"
+          }
+        ],
+        "unit": "currencyCNY"
+      }
+    ],
+    
+    "alerts": [
+      {
+        "name": "单轮成本超限",
+        "condition": "avg(ai_cs_cost_per_request) > 0.012",
+        "duration": "5m",
+        "severity": "critical",
+        "action": "auto_rollback_model",
+        "notification": ["oncall-pager", "slack-alerts"]
+      },
+      {
+        "name": "成本增长异常",
+        "condition": "rate(ai_cs_total_cost[5m]) > rate(ai_cs_total_cost[1h] offset 1d) * 1.5",
+        "duration": "10m",
+        "severity": "warning",
+        "notification": ["slack-alerts"]
+      }
+    ]
+  },
+  
+  "cost_formula": {
+    "description": "单轮成本计算公式",
+    "formula": "cost = (input_tokens × 0.002/1K) + (output_tokens × 0.006/1K) + (vector_queries × 0.0001) + (feature_reads × 0.00001)",
+    "components": [
+      {
+        "name": "input_token_cost",
+        "unit_price": 0.002,
+        "unit": "per 1000 tokens",
+        "typical_usage": 500,
+        "typical_cost": 0.001
+      },
+      {
+        "name": "output_token_cost",
+        "unit_price": 0.006,
+        "unit": "per 1000 tokens",
+        "typical_usage": 200,
+        "typical_cost": 0.0012
+      },
+      {
+        "name": "vector_query_cost",
+        "unit_price": 0.0001,
+        "unit": "per query",
+        "typical_usage": 3,
+        "typical_cost": 0.0003
+      },
+      {
+        "name": "feature_read_cost",
+        "unit_price": 0.00001,
+        "unit": "per read",
+        "typical_usage": 10,
+        "typical_cost": 0.0001
+      }
+    ],
+    "total_typical_cost": 0.0025,
+    "budget_target": 0.01,
+    "actual_average": 0.008
+  },
+  
+  "prometheus_rules": {
+    "groups": [
+      {
+        "name": "ai_cs_cost_rules",
+        "interval": "30s",
+        "rules": [
+          {
+            "record": "ai_cs_cost_per_request",
+            "expr": "(ai_cs_input_tokens_total * 0.002 / 1000 + ai_cs_output_tokens_total * 0.006 / 1000 + ai_cs_vector_queries_total * 0.0001 + ai_cs_feature_reads_total * 0.00001) / ai_cs_requests_total"
+          },
+          {
+            "record": "ai_cs_hourly_cost",
+            "expr": "sum(increase(ai_cs_total_cost[1h]))"
+          },
+          {
+            "record": "ai_cs_daily_cost_projection",
+            "expr": "ai_cs_hourly_cost * 24"
+          }
+        ]
+      }
+    ],
+    
+    "alerting_rules": [
+      {
+        "alert": "HighCostPerRequest",
+        "expr": "ai_cs_cost_per_request > 0.012",
+        "for": "5m",
+        "labels": {
+          "severity": "critical",
+          "team": "ai-cs"
+        },
+        "annotations": {
+          "summary": "单轮成本超过阈值",
+          "description": "当前成本 {{ $value | printf \"%.4f\" }} 元，超过 0.012 元阈值",
+          "runbook": "https://wiki.internal/runbooks/ai-cs-cost-alert",
+          "action": "自动触发模型回滚"
+        }
+      },
+      {
+        "alert": "DailyBudgetRisk",
+        "expr": "ai_cs_daily_cost_projection > 150000",
+        "for": "30m",
+        "labels": {
+          "severity": "warning"
+        },
+        "annotations": {
+          "summary": "日成本预计超过 15 万",
+          "description": "按当前速率，日成本预计 {{ $value | humanize }} 元"
+        }
+      }
+    ]
+  }
+}

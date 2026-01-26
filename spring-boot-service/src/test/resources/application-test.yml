@@ -1,0 +1,44 @@
+# Test Profile Configuration
+spring:
+  config:
+    activate:
+      on-profile: test
+  main:
+    allow-bean-definition-overriding: true
+
+# Server
+server:
+  port: 0  # Random port for tests
+
+# AWS Mock Configuration
+aws:
+  region: us-east-1
+  endpoint-override: http://localhost:4566
+
+# A/B Test Configuration
+ab-test:
+  enabled: true
+  default-model-version: v1.0.0-test
+  challenger-model-version: v1.1.0-test
+  challenger-traffic-percent: 50
+  model-endpoints:
+    v1.0.0-test: test-endpoint-control
+    v1.1.0-test: test-endpoint-treatment
+
+# DynamoDB Tables
+dynamodb:
+  tables:
+    conversations: ai_cs_conversations_test
+    feedbacks: ai_cs_feedbacks_test
+
+# Logging
+logging:
+  level:
+    root: WARN
+    com.ecommerce.aics: DEBUG
+
+# Metrics - Disabled for tests
+management:
+  metrics:
+    enable:
+      all: false

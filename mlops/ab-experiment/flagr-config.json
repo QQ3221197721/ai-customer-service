@@ -1,0 +1,219 @@
+{
+  "experiments": {
+    "ai_cs_model_ab_test": {
+      "id": "exp_ai_cs_model_2024_q4",
+      "description": "AI客服模型 A/B 测试: v1.0 vs v2.0",
+      "status": "running",
+      "created_at": "2024-10-01T00:00:00Z",
+      "owner": "ai-cs-team",
+      
+      "traffic_allocation": {
+        "method": "user_id_hash",
+        "total_buckets": 1000,
+        "hash_function": "murmur3",
+        "salt": "ai_cs_2024_q4"
+      },
+      
+      "variants": [
+        {
+          "key": "control",
+          "name": "Control - v1.0",
+          "description": "当前生产模型 Qwen2-72B-LoRA v1.0",
+          "weight": 50,
+          "bucket_range": [0, 499],
+          "config": {
+            "model_version": "v1.0",
+            "endpoint": "ai-cs-model-control",
+            "temperature": 0.7,
+            "max_tokens": 512
+          }
+        },
+        {
+          "key": "treatment_a",
+          "name": "Treatment A - v2.0 标准",
+          "description": "新模型 v2.0 标准配置",
+          "weight": 25,
+          "bucket_range": [500, 749],
+          "config": {
+            "model_version": "v2.0",
+            "endpoint": "ai-cs-model-treatment",
+            "temperature": 0.7,
+            "max_tokens": 512
+          }
+        },
+        {
+          "key": "treatment_b",
+          "name": "Treatment B - v2.0 激进",
+          "description": "新模型 v2.0 较低温度配置",
+          "weight": 25,
+          "bucket_range": [750, 999],
+          "config": {
+            "model_version": "v2.0",
+            "endpoint": "ai-cs-model-treatment",
+            "temperature": 0.5,
+            "max_tokens": 768
+          }
+        }
+      ],
+      
+      "metrics": {
+        "primary": [
+          {
+            "name": "satisfaction_rate",
+            "display_name": "用户满意度",
+            "type": "ratio",
+            "numerator": "positive_feedbacks",
+            "denominator": "total_feedbacks",
+            "target": 0.87,
+            "mde": 0.02,
+            "significance_level": 0.05
+          },
+          {
+            "name": "resolution_rate",
+            "display_name": "AI解决率",
+            "type": "ratio",
+            "numerator": "ai_resolved",
+            "denominator": "total_sessions",
+            "target": 0.85,
+            "mde": 0.03
+          }
+        ],
+        "secondary": [
+          {
+            "name": "avg_cost_per_session",
+            "display_name": "平均单轮成本",
+            "type": "mean",
+            "field": "session_cost",
+            "target": 0.01,
+            "direction": "lower_is_better"
+          },
+          {
+            "name": "ttft_p99",
+            "display_name": "首Token延迟P99",
+            "type": "percentile",
+            "percentile": 99,
+            "field": "ttft_ms",
+            "target": 500,
+            "direction": "lower_is_better"
+          },
+          {
+            "name": "e2e_latency_p95",
+            "display_name": "端到端延迟P95",
+            "type": "percentile",
+            "percentile": 95,
+            "field": "e2e_latency_ms",
+            "target": 1000,
+            "direction": "lower_is_better"
+          }
+        ],
+        "guardrails": [
+          {
+            "name": "error_rate",
+            "display_name": "错误率",
+            "type": "ratio",
+            "threshold": 0.01,
+            "action": "pause_experiment"
+          },
+          {
+            "name": "escalation_rate",
+            "display_name": "转人工率",
+            "type": "ratio",
+            "threshold": 0.20,
+            "action": "alert"
+          }
+        ]
+      },
+      
+      "targeting": {
+        "rules": [
+          {
+            "condition": "user.is_vip == true",
+            "action": "force_variant",
+            "variant": "control",
+            "reason": "VIP用户使用稳定版本"
+          },
+          {
+            "condition": "user.region in ['test_region']",
+            "action": "force_variant",
+            "variant": "treatment_b",
+            "reason": "测试地区优先使用新功能"
+          }
+        ],
+        "exclusions": [
+          {
+            "condition": "session.channel == 'api'",
+            "reason": "API调用不参与实验"
+          }
+        ]
+      },
+      
+      "schedule": {
+        "start_time": "2024-10-01T00:00:00Z",
+        "end_time": "2024-10-31T23:59:59Z",
+        "ramp_up": {
+          "enabled": true,
+          "stages": [
+            {"percentage": 10, "duration_hours": 24},
+            {"percentage": 30, "duration_hours": 48},
+            {"percentage": 50, "duration_hours": 72},
+            {"percentage": 100, "duration_hours": 0}
+          ]
+        }
+      },
+      
+      "rollback": {
+        "auto_rollback": true,
+        "conditions": [
+          {
+            "metric": "error_rate",
+            "threshold": 0.02,
+            "duration_minutes": 5
+          },
+          {
+            "metric": "e2e_latency_p99",
+            "threshold": 2000,
+            "duration_minutes": 10
+          }
+        ]
+      }
+    }
+  },
+  
+  "flink_aggregation_sql": "-- A/B 实验实时指标聚合\n-- 每5分钟滑动窗口聚合\n\nCREATE TABLE experiment_events (\n    session_id STRING,\n    user_id STRING,\n    ab_group STRING,\n    model_version STRING,\n    feedback_type STRING,\n    cost DOUBLE,\n    ttft_ms BIGINT,\n    e2e_latency_ms BIGINT,\n    is_resolved BOOLEAN,\n    is_escalated BOOLEAN,\n    has_error BOOLEAN,\n    event_time TIMESTAMP(3),\n    WATERMARK FOR event_time AS event_time - INTERVAL '10' SECOND\n) WITH (\n    'connector' = 'kafka',\n    'topic' = 'cs.experiment.events',\n    'properties.bootstrap.servers' = 'kafka-cluster:9092',\n    'format' = 'json'\n);\n\nCREATE TABLE experiment_metrics_sink (\n    ab_group STRING,\n    model_version STRING,\n    window_start TIMESTAMP(3),\n    window_end TIMESTAMP(3),\n    total_sessions BIGINT,\n    positive_feedbacks BIGINT,\n    negative_feedbacks BIGINT,\n    satisfaction_rate DOUBLE,\n    ai_resolved BIGINT,\n    resolution_rate DOUBLE,\n    escalated_count BIGINT,\n    error_count BIGINT,\n    error_rate DOUBLE,\n    avg_cost DOUBLE,\n    ttft_p50 DOUBLE,\n    ttft_p99 DOUBLE,\n    e2e_p50 DOUBLE,\n    e2e_p95 DOUBLE,\n    PRIMARY KEY (ab_group, model_version, window_end) NOT ENFORCED\n) WITH (\n    'connector' = 'upsert-kafka',\n    'topic' = 'cs.experiment.metrics',\n    'properties.bootstrap.servers' = 'kafka-cluster:9092',\n    'key.format' = 'json',\n    'value.format' = 'json'\n);\n\n-- 实时聚合查询\nINSERT INTO experiment_metrics_sink\nSELECT\n    ab_group,\n    model_version,\n    HOP_START(event_time, INTERVAL '1' MINUTE, INTERVAL '5' MINUTE) AS window_start,\n    HOP_END(event_time, INTERVAL '1' MINUTE, INTERVAL '5' MINUTE) AS window_end,\n    COUNT(*) AS total_sessions,\n    SUM(CASE WHEN feedback_type = 'positive' THEN 1 ELSE 0 END) AS positive_feedbacks,\n    SUM(CASE WHEN feedback_type = 'negative' THEN 1 ELSE 0 END) AS negative_feedbacks,\n    CAST(SUM(CASE WHEN feedback_type = 'positive' THEN 1 ELSE 0 END) AS DOUBLE) /\n        NULLIF(SUM(CASE WHEN feedback_type IN ('positive', 'negative') THEN 1 ELSE 0 END), 0) AS satisfaction_rate,\n    SUM(CASE WHEN is_resolved THEN 1 ELSE 0 END) AS ai_resolved,\n    CAST(SUM(CASE WHEN is_resolved THEN 1 ELSE 0 END) AS DOUBLE) / COUNT(*) AS resolution_rate,\n    SUM(CASE WHEN is_escalated THEN 1 ELSE 0 END) AS escalated_count,\n    SUM(CASE WHEN has_error THEN 1 ELSE 0 END) AS error_count,\n    CAST(SUM(CASE WHEN has_error THEN 1 ELSE 0 END) AS DOUBLE) / COUNT(*) AS error_rate,\n    AVG(cost) AS avg_cost,\n    PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY ttft_ms) AS ttft_p50,\n    PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY ttft_ms) AS ttft_p99,\n    PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY e2e_latency_ms) AS e2e_p50,\n    PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY e2e_latency_ms) AS e2e_p95\nFROM experiment_events\nGROUP BY\n    ab_group,\n    model_version,\n    HOP(event_time, INTERVAL '1' MINUTE, INTERVAL '5' MINUTE);",
+  
+  "dashboard_template": {
+    "title": "AI客服 A/B 实验 Dashboard",
+    "panels": [
+      {
+        "title": "实时满意度对比",
+        "type": "timeseries",
+        "query": "ai_cs_satisfaction_rate{experiment='ai_cs_model_ab_test'} by (ab_group)"
+      },
+      {
+        "title": "AI解决率对比",
+        "type": "timeseries",
+        "query": "ai_cs_resolution_rate{experiment='ai_cs_model_ab_test'} by (ab_group)"
+      },
+      {
+        "title": "平均成本对比",
+        "type": "bargauge",
+        "query": "avg(ai_cs_cost_per_session{experiment='ai_cs_model_ab_test'}) by (ab_group)"
+      },
+      {
+        "title": "延迟分布",
+        "type": "heatmap",
+        "query": "ai_cs_e2e_latency_seconds_bucket{experiment='ai_cs_model_ab_test'}"
+      },
+      {
+        "title": "统计显著性",
+        "type": "stat",
+        "query": "ai_cs_experiment_p_value{experiment='ai_cs_model_ab_test', metric='satisfaction_rate'}"
+      },
+      {
+        "title": "样本量",
+        "type": "stat",
+        "query": "sum(ai_cs_experiment_sample_count{experiment='ai_cs_model_ab_test'}) by (ab_group)"
+      }
+    ]
+  }
+}

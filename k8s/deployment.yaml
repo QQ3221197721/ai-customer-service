@@ -1,0 +1,265 @@
+# ============================================
+# AI Customer Service - Kubernetes Deployment
+# ============================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-services
+  labels:
+    app.kubernetes.io/name: ai-customer-service
+---
+# ConfigMap - 应用配置
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-cs-config
+  namespace: ai-services
+  labels:
+    app: ai-customer-service
+data:
+  SPRING_PROFILES_ACTIVE: "prod"
+  AWS_REGION: "ap-northeast-1"
+  AB_TEST_ENABLED: "true"
+  AB_TEST_CHALLENGER_TRAFFIC_PERCENT: "10"
+---
+# Secret - 敏感配置 (实际使用时通过外部Secret管理)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-cs-secret
+  namespace: ai-services
+  labels:
+    app: ai-customer-service
+type: Opaque
+stringData:
+  # 使用IRSA或Secrets Manager，此处仅为占位
+  SAGEMAKER_ROLE_ARN: "arn:aws:iam::ACCOUNT_ID:role/SageMakerExecutionRole"
+---
+# Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-customer-service
+  namespace: ai-services
+  labels:
+    app: ai-customer-service
+    version: v1.0.0
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: ai-customer-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: ai-customer-service
+        version: v1.0.0
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/actuator/prometheus"
+    spec:
+      serviceAccountName: ai-customer-service
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: app
+          image: ACCOUNT_ID.dkr.ecr.ap-northeast-1.amazonaws.com/ai-customer-service:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: ai-cs-config
+            - secretRef:
+                name: ai-cs-secret
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 10"]
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - ai-customer-service
+                topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: ai-customer-service
+---
+# Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-customer-service
+  namespace: ai-services
+  labels:
+    app: ai-customer-service
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    app: ai-customer-service
+---
+# HPA - 自动扩缩容
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ai-customer-service-hpa
+  namespace: ai-services
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ai-customer-service
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+    - type: Pods
+      pods:
+        metric:
+          name: ai_cs_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "100"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 10
+          periodSeconds: 60
+---
+# PodDisruptionBudget - 保证高可用
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ai-customer-service-pdb
+  namespace: ai-services
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: ai-customer-service
+---
+# ServiceAccount - IRSA配置
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-customer-service
+  namespace: ai-services
+  annotations:
+    # EKS IRSA - 配置AWS IAM角色
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/ai-customer-service-role
+---
+# Ingress - ALB配置
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-customer-service-ingress
+  namespace: ai-services
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/healthcheck-path: /api/v1/health
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: "15"
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:ap-northeast-1:ACCOUNT_ID:certificate/CERT_ID
+spec:
+  rules:
+    - host: ai-cs.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ai-customer-service
+                port:
+                  number: 80
+---
+# ServiceMonitor - Prometheus Operator
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ai-customer-service-monitor
+  namespace: ai-services
+  labels:
+    app: ai-customer-service
+spec:
+  selector:
+    matchLabels:
+      app: ai-customer-service
+  endpoints:
+    - port: http
+      path: /actuator/prometheus
+      interval: 15s
+      scrapeTimeout: 10s
+  namespaceSelector:
+    matchNames:
+      - ai-services

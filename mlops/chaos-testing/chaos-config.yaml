@@ -1,0 +1,340 @@
+# ============================================
+# 压测与混沌工程配置
+# Gatling 100W 并发 + ChaosMesh 故障注入
+# ============================================
+
+# 质量门配置
+quality_gate:
+  unit_test_coverage: 0.95      # ≥ 95%
+  performance_baseline:
+    ttft_p99_ms: 500            # < 500ms
+    e2e_latency_p95_ms: 1000    # < 1s
+  reward_model_score: 0.8       # ≥ 0.8
+  cost_per_request: 0.012       # ≤ 0.012 元
+  
+  # 验证脚本
+  check_script: |
+    #!/usr/bin/env python3
+    """质量门检查脚本"""
+    import json
+    import sys
+    import requests
+    
+    def check_quality_gate():
+        results = {
+            'passed': True,
+            'checks': []
+        }
+        
+        # 1. 单元测试覆盖率
+        coverage = get_coverage_from_jacoco()
+        check = {
+            'name': 'unit_test_coverage',
+            'expected': '>= 95%',
+            'actual': f'{coverage:.1%}',
+            'passed': coverage >= 0.95
+        }
+        results['checks'].append(check)
+        
+        # 2. 性能基线
+        perf = get_performance_metrics()
+        check = {
+            'name': 'ttft_p99',
+            'expected': '< 500ms',
+            'actual': f'{perf["ttft_p99"]}ms',
+            'passed': perf['ttft_p99'] < 500
+        }
+        results['checks'].append(check)
+        
+        # 3. Reward Model 评分
+        rm_score = get_rm_evaluation_score()
+        check = {
+            'name': 'rm_score',
+            'expected': '>= 0.8',
+            'actual': f'{rm_score:.2f}',
+            'passed': rm_score >= 0.8
+        }
+        results['checks'].append(check)
+        
+        # 4. 单轮成本
+        cost = get_avg_cost_per_request()
+        check = {
+            'name': 'cost_per_request',
+            'expected': '<= 0.012',
+            'actual': f'{cost:.4f} 元',
+            'passed': cost <= 0.012
+        }
+        results['checks'].append(check)
+        
+        # 汇总
+        results['passed'] = all(c['passed'] for c in results['checks'])
+        
+        with open('quality-gate-report.json', 'w') as f:
+            json.dump(results, f, indent=2, ensure_ascii=False)
+        
+        if not results['passed']:
+            print("❌ 质量门检查未通过!")
+            for c in results['checks']:
+                status = '✓' if c['passed'] else '✗'
+                print(f"  {status} {c['name']}: {c['actual']} (期望: {c['expected']})")
+            sys.exit(1)
+        
+        print("✓ 质量门检查通过!")
+        return 0
+
+---
+# Gatling 压测配置
+gatling:
+  scenarios:
+    baseline:
+      description: "基准压测 - 10W 并发"
+      users: 100000
+      duration: 600  # 10 分钟
+      ramp_up: 60    # 1 分钟爬坡
+      success_rate: 0.99
+      ttft_p99_ms: 500
+      
+    peak:
+      description: "峰值压测 - 100W 并发"
+      users: 1000000
+      duration: 1800  # 30 分钟
+      ramp_up: 300    # 5 分钟爬坡
+      success_rate: 0.95
+      ttft_p99_ms: 1000
+      
+    stress:
+      description: "极限压测 - 150W 并发"
+      users: 1500000
+      duration: 300  # 5 分钟
+      ramp_up: 60
+      success_rate: 0.90
+      ttft_p99_ms: 2000
+
+  simulation_script: |
+    // Gatling Scala 压测脚本
+    package aics
+    
+    import io.gatling.core.Predef._
+    import io.gatling.http.Predef._
+    import scala.concurrent.duration._
+    
+    class AiCsPeakLoadSimulation extends Simulation {
+      
+      val httpProtocol = http
+        .baseUrl("https://ai-cs.example.com")
+        .acceptHeader("application/json")
+        .contentTypeHeader("application/json")
+        .shareConnections
+      
+      val feeder = csv("users.csv").circular
+      
+      val customerQuery = scenario("AI客服咨询")
+        .feed(feeder)
+        .exec(
+          http("发送消息")
+            .post("/api/v1/chat")
+            .body(StringBody("""{
+              "user_id": "${user_id}",
+              "session_id": "${session_id}",
+              "message": "${message}"
+            }"""))
+            .check(status.is(200))
+            .check(jsonPath("$.reply").exists)
+            .check(responseTimeInMillis.saveAs("response_time"))
+        )
+        .exec { session =>
+          val responseTime = session("response_time").as[Int]
+          if (responseTime > 1000) {
+            println(s"慢请求: ${responseTime}ms")
+          }
+          session
+        }
+      
+      setUp(
+        customerQuery.inject(
+          rampUsers(1000000) during (5.minutes),  // 5分钟爬坡到100W
+          constantUsersPerSec(100000) during (30.minutes)  // 保持30分钟
+        ).protocols(httpProtocol)
+      ).assertions(
+        global.successfulRequests.percent.gte(95),
+        global.responseTime.percentile(99).lt(1000),
+        forAll.responseTime.percentile(50).lt(500)
+      )
+    }
+
+---
+# ChaosMesh 混沌实验配置
+chaos_mesh:
+  experiments:
+    # 实验1: 随机杀 Pod
+    - name: pod-kill-random
+      description: "随机杀死 30% 的 Pod，验证自动恢复"
+      kind: PodChaos
+      spec:
+        action: pod-kill
+        mode: random-max-percent
+        value: "30"
+        selector:
+          namespaces:
+            - ai-cs
+          labelSelectors:
+            app: ai-cs-inference
+        duration: "5m"
+      expected_recovery_time: "30s"
+      success_criteria:
+        - "error_rate < 0.05"
+        - "p99_latency < 2000ms"
+        
+    # 实验2: 网络延迟
+    - name: network-delay
+      description: "注入 200ms 网络延迟，验证超时处理"
+      kind: NetworkChaos
+      spec:
+        action: delay
+        mode: all
+        selector:
+          namespaces:
+            - ai-cs
+          labelSelectors:
+            app: ai-cs-model-server
+        delay:
+          latency: "200ms"
+          correlation: "100"
+          jitter: "50ms"
+        duration: "10m"
+      success_criteria:
+        - "降级策略正确触发"
+        - "用户可见延迟 < 1.5s"
+        
+    # 实验3: GPU 掉卡
+    - name: gpu-failure
+      description: "模拟 1/8 GPU 掉卡，验证请求重路由"
+      kind: StressChaos
+      spec:
+        mode: one
+        selector:
+          namespaces:
+            - ai-cs
+          labelSelectors:
+            app: ai-cs-model-server
+        stressors:
+          memory:
+            workers: 4
+            size: "70GB"  # 触发 OOM
+        duration: "5m"
+      success_criteria:
+        - "请求自动路由到其他节点"
+        - "无用户可见错误"
+        
+    # 实验4: 依赖服务故障
+    - name: redis-failure
+      description: "Redis 主节点故障，验证缓存降级"
+      kind: PodChaos
+      spec:
+        action: pod-kill
+        mode: one
+        selector:
+          namespaces:
+            - ai-cs
+          labelSelectors:
+            app: redis-master
+        duration: "3m"
+      success_criteria:
+        - "自动切换到从节点"
+        - "特征查询降级到数据库"
+        
+    # 实验5: 模型服务超时
+    - name: inference-timeout
+      description: "模型推理超时，验证熔断机制"
+      kind: NetworkChaos
+      spec:
+        action: delay
+        mode: all
+        selector:
+          namespaces:
+            - ai-cs
+          labelSelectors:
+            app: ai-cs-model-server
+        delay:
+          latency: "5000ms"  # 超过 3s 超时阈值
+        duration: "5m"
+      success_criteria:
+        - "熔断器正确打开"
+        - "返回降级回答"
+        - "转人工流程触发"
+
+  # 复盘模板
+  postmortem_template: |
+    # 混沌实验复盘报告
+    
+    ## 实验信息
+    - 实验名称: ${experiment_name}
+    - 执行时间: ${execution_time}
+    - 持续时间: ${duration}
+    - 执行人员: ${operator}
+    
+    ## 实验目的
+    ${experiment_purpose}
+    
+    ## 实验配置
+    ```yaml
+    ${experiment_config}
+    ```
+    
+    ## 预期结果
+    ${expected_results}
+    
+    ## 实际结果
+    
+    ### 关键指标
+    | 指标 | 实验前 | 实验中 | 实验后 | 阈值 |
+    |------|--------|--------|--------|------|
+    | 错误率 | ${error_rate_before} | ${error_rate_during} | ${error_rate_after} | < 5% |
+    | P99延迟 | ${p99_before} | ${p99_during} | ${p99_after} | < 2000ms |
+    | 恢复时间 | - | - | ${recovery_time} | < 30s |
+    
+    ### 告警触发情况
+    ${alert_summary}
+    
+    ### 自动化响应
+    ${automation_response}
+    
+    ## 发现的问题
+    ${issues_found}
+    
+    ## 改进措施
+    | 问题 | 责任人 | 截止日期 | 状态 |
+    |------|--------|----------|------|
+    ${action_items}
+    
+    ## 结论
+    - [ ] 实验通过
+    - [ ] 需要修复后重新验证
+    - [ ] 需要架构调整
+    
+    ## 附录
+    - Grafana 截图: ${grafana_link}
+    - 日志分析: ${log_link}
+    - Trace 链路: ${trace_link}
+
+---
+# 压测数据生成配置
+test_data:
+  users_csv: |
+    user_id,session_id,message
+    user_001,sess_001,我的订单什么时候发货？
+    user_002,sess_002,怎么申请退款？
+    user_003,sess_003,商品质量有问题
+    user_004,sess_004,查询物流信息
+    user_005,sess_005,修改收货地址
+    # ... 更多测试数据
+    
+  message_templates:
+    - "订单号 {order_id} 什么时候发货？"
+    - "我要退款，订单号 {order_id}"
+    - "商品 {product_id} 还有货吗？"
+    - "物流怎么还没更新？"
+    - "可以修改收货地址吗？"
+    - "发票怎么开？"
+    - "优惠券怎么使用？"
+    - "会员积分怎么查？"

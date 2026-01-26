@@ -1,0 +1,189 @@
+# ============================================
+# GitLab CI/CD 流水线配置
+# GitOps: Argo CD + App-of-Apps 三集群
+# 质量门: 单测 > 95%, 性能基线, RM ≥ 0.8, 成本 ≤ 0.012
+# ============================================
+
+stages:
+  - build
+  - test
+  - quality-gate
+  - deploy-dev
+  - deploy-stg
+  - deploy-prd
+
+variables:
+  DOCKER_REGISTRY: "ai-cs-registry.cn-shanghai.cr.aliyuncs.com"
+  HELM_CHART_PATH: "helm/ai-cs-inference"
+  ARGOCD_SERVER: "argocd.ai-cs.internal"
+
+# ================== 构建阶段 ==================
+build:
+  stage: build
+  image: docker:24.0
+  services:
+    - docker:24.0-dind
+  script:
+    - echo "Building inference service image..."
+    - docker build -t ${DOCKER_REGISTRY}/ai-cs-inference:${CI_COMMIT_SHA} -f Dockerfile .
+    - docker push ${DOCKER_REGISTRY}/ai-cs-inference:${CI_COMMIT_SHA}
+    
+    # 构建模型服务镜像
+    - docker build -t ${DOCKER_REGISTRY}/ai-cs-model-server:${CI_COMMIT_SHA} -f Dockerfile.model .
+    - docker push ${DOCKER_REGISTRY}/ai-cs-model-server:${CI_COMMIT_SHA}
+  tags:
+    - docker
+  only:
+    - main
+    - develop
+    - /^release\/.*$/
+
+# ================== 测试阶段 ==================
+unit-test:
+  stage: test
+  image: eclipse-temurin:21-jdk
+  script:
+    - cd spring-boot-service
+    - ./mvnw test -Dmaven.test.failure.ignore=false
+    - ./mvnw jacoco:report
+  artifacts:
+    reports:
+      junit: spring-boot-service/target/surefire-reports/*.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: spring-boot-service/target/site/jacoco/jacoco.xml
+  coverage: '/Total.*?([0-9]{1,3})%/'
+
+integration-test:
+  stage: test
+  image: eclipse-temurin:21-jdk
+  services:
+    - redis:7.2
+    - localstack/localstack:latest
+  variables:
+    AWS_ENDPOINT: "http://localstack:4566"
+    REDIS_HOST: "redis"
+  script:
+    - cd spring-boot-service
+    - ./mvnw verify -Pintegration-test
+  artifacts:
+    reports:
+      junit: spring-boot-service/target/failsafe-reports/*.xml
+
+performance-test:
+  stage: test
+  image: grafana/k6:latest
+  script:
+    - k6 run --out json=results.json scripts/k6-baseline.js
+    - python scripts/parse_k6_results.py results.json
+  artifacts:
+    paths:
+      - results.json
+      - performance-report.html
+  when: manual
+
+# ================== 质量门 ==================
+quality-gate:
+  stage: quality-gate
+  image: python:3.11
+  script:
+    - pip install requests pyyaml
+    - python scripts/quality_gate_check.py
+  variables:
+    # 质量门配置
+    MIN_UNIT_TEST_COVERAGE: "95"
+    MAX_TTFT_P99_MS: "500"
+    MIN_RM_SCORE: "0.8"
+    MAX_COST_PER_REQUEST: "0.012"
+  artifacts:
+    paths:
+      - quality-gate-report.json
+  allow_failure: false
+
+# ================== 部署阶段 ==================
+deploy-dev:
+  stage: deploy-dev
+  image: argoproj/argocd:v2.9
+  script:
+    - argocd login ${ARGOCD_SERVER} --username admin --password ${ARGOCD_PASSWORD} --insecure
+    - argocd app sync ai-cs-dev --prune
+    - argocd app wait ai-cs-dev --health --timeout 300
+  environment:
+    name: development
+    url: https://ai-cs-dev.internal
+  only:
+    - develop
+
+deploy-stg:
+  stage: deploy-stg
+  image: argoproj/argocd:v2.9
+  script:
+    - argocd login ${ARGOCD_SERVER} --username admin --password ${ARGOCD_PASSWORD} --insecure
+    - argocd app sync ai-cs-stg --prune
+    - argocd app wait ai-cs-stg --health --timeout 300
+    # 冒烟测试
+    - python scripts/smoke_test.py --env stg
+  environment:
+    name: staging
+    url: https://ai-cs-stg.internal
+  only:
+    - main
+  needs:
+    - quality-gate
+
+deploy-prd-canary:
+  stage: deploy-prd
+  image: argoproj/argocd:v2.9
+  script:
+    - argocd login ${ARGOCD_SERVER} --username admin --password ${ARGOCD_PASSWORD} --insecure
+    # 金丝雀部署 - 10% 流量
+    - |
+      argocd app patch ai-cs-prd --patch '[
+        {"op": "replace", "path": "/spec/source/helm/parameters/0", "value": {"name": "canary.weight", "value": "10"}}
+      ]' --type json
+    - argocd app sync ai-cs-prd --prune
+    - argocd app wait ai-cs-prd --health --timeout 600
+    # 观察 5 分钟
+    - sleep 300
+    - python scripts/canary_health_check.py --threshold 0.01
+  environment:
+    name: production-canary
+    url: https://ai-cs.example.com
+  when: manual
+  only:
+    - /^release\/.*$/
+
+deploy-prd-full:
+  stage: deploy-prd
+  image: argoproj/argocd:v2.9
+  script:
+    - argocd login ${ARGOCD_SERVER} --username admin --password ${ARGOCD_PASSWORD} --insecure
+    # 全量发布
+    - |
+      argocd app patch ai-cs-prd --patch '[
+        {"op": "replace", "path": "/spec/source/helm/parameters/0", "value": {"name": "canary.weight", "value": "100"}}
+      ]' --type json
+    - argocd app sync ai-cs-prd --prune
+    - argocd app wait ai-cs-prd --health --timeout 600
+  environment:
+    name: production
+    url: https://ai-cs.example.com
+  when: manual
+  needs:
+    - deploy-prd-canary
+  only:
+    - /^release\/.*$/
+
+# ================== 回滚 ==================
+rollback-prd:
+  stage: deploy-prd
+  image: argoproj/argocd:v2.9
+  script:
+    - argocd login ${ARGOCD_SERVER} --username admin --password ${ARGOCD_PASSWORD} --insecure
+    - argocd app rollback ai-cs-prd 1
+    - argocd app wait ai-cs-prd --health --timeout 300
+  environment:
+    name: production
+  when: manual
+  only:
+    - /^release\/.*$/
